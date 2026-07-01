@@ -1,0 +1,388 @@
+import streamlit as str_app
+import re
+import os
+import pandas as pd
+from google import genai
+from google.genai import types
+
+# ==========================================================
+# 1. PAGE CONFIG
+# ==========================================================
+str_app.set_page_config(
+    page_title="The Fortress AI",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
+# ==========================================================
+# 2. API KEY (now read from environment variable, not hardcoded)
+# ==========================================================
+# IMPORTANT: Set this as an environment variable before running, e.g.:
+#   export GEMINI_API_KEY="your-key-here"          (Mac/Linux)
+#   setx GEMINI_API_KEY "your-key-here"             (Windows)
+# Do NOT commit a real key into this file or a public repo.
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+
+if not GEMINI_API_KEY:
+    str_app.error("GEMINI_API_KEY environment variable is not set. Please configure it before using the AI services.")
+    str_app.stop()
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+# ==========================================================
+# 3. TIER PASSWORDS (read from environment, with generated fallbacks)
+# ==========================================================
+# You can override these by setting environment variables:
+#   BASIC_PASSWORD, ELITE_PASSWORD, VIP_PASSWORD
+# The fallback values below are the passwords generated for you —
+# see the chat message for the list.
+TIER_PASSWORDS = {
+    "Basic": os.environ.get("BASIC_PASSWORD", "Fx7-Basic-Qm2"),
+    "Elite": os.environ.get("ELITE_PASSWORD", "Zt4-Elite-Wp9"),
+    "VIP":   os.environ.get("VIP_PASSWORD",   "Rk8-VIP-Ln3x"),
+}
+
+# ==========================================================
+# 4. THEME (unchanged)
+# ==========================================================
+str_app.markdown("""
+<style>
+    .stApp {
+        background-color: #000000 !important;
+        color: #ffffff !important;
+        font-family: 'Courier New', Courier, monospace;
+        overflow-x: hidden;
+    }
+    .stMarkdown, .stSubheader, .stCaption, p, h1, h2, h3, h4, h5, h6, label, span {
+        color: #ffffff !important;
+    }
+    .stApp::before {
+        content: "";
+        position: fixed;
+        top: -50%;
+        left: -50%;
+        width: 200%;
+        height: 200%;
+        background-image:
+            linear-gradient(rgba(0, 114, 245, 0.1) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(0, 114, 245, 0.1) 1px, transparent 1px);
+        background-size: 40px 40px;
+        transform: perspective(500px) rotateX(60deg);
+        animation: grid-move 20s linear infinite;
+        z-index: -1;
+        pointer-events: none;
+    }
+    @keyframes grid-move {
+        0% { transform: perspective(500px) rotateX(60deg) translateY(0); }
+        100% { transform: perspective(500px) rotateX(60deg) translateY(40px); }
+    }
+    div.stButton > button:first-child {
+        background-color: #000000 !important;
+        color: #ffffff !important;
+        border: 1px solid #0072f5 !important;
+        border-radius: 4px !important;
+        padding: 12px 28px !important;
+        font-weight: bold !important;
+        letter-spacing: 1px !important;
+        transition: all 0.3s ease-in-out !important;
+        width: 100%;
+    }
+    div.stButton > button:first-child:hover {
+        background-color: #0072f5 !important;
+        color: #ffffff !important;
+        box-shadow: 0 0 20px rgba(0, 114, 245, 0.6);
+    }
+    div[data-baseweb="input"], textarea {
+        background-color: #0a0a0a !important;
+        border: 1px solid #0072f5 !important;
+        color: #ffffff !important;
+    }
+    div[data-testid="stFileUploader"] {
+        border: 1px dashed #0072f5 !important;
+        background-color: #050505 !important;
+        padding: 10px !important;
+    }
+    .stAlert {
+        background-color: #0a0a0a !important;
+        border: 1px solid #333333 !important;
+    }
+    footer, header { visibility: hidden !important; }
+
+    /* Non-clickable preview cards on the homepage */
+    .service-card {
+        border: 1px solid #333333;
+        border-radius: 6px;
+        padding: 18px 20px;
+        margin-bottom: 14px;
+        background-color: #0a0a0a;
+        opacity: 0.85;
+    }
+    .service-card h4 {
+        margin: 0 0 6px 0;
+        color: #0072f5 !important;
+    }
+    .tier-nav {
+        display: flex;
+        justify-content: flex-end;
+        gap: 10px;
+        margin-bottom: 10px;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# ==========================================================
+# 5. SECURITY HELPER
+# ==========================================================
+def local_cyberwall_check(user_input: str):
+    blacklist = [
+        r"(?i)\b(drop|delete|insert|update|select)\b.*?\b(table|from|where)\b",
+        r"(?i)<script.*?>.*?</script.*?>",
+        r"(\.\.\/|\.\.\\)"
+    ]
+    for pattern in blacklist:
+        if re.search(pattern, user_input):
+            return False
+    return True
+
+# ==========================================================
+# 6. SESSION STATE
+# ==========================================================
+if "clients_db" not in str_app.session_state:
+    str_app.session_state.clients_db = pd.DataFrame([
+        {"Name": "Alpha Corporation", "Number": "+201009876543", "Account Status": "Verified Lead"},
+        {"Name": "Quantum Tech", "Number": "+201112233445", "Account Status": "Verified Lead"}
+    ])
+
+if "current_page" not in str_app.session_state:
+    str_app.session_state.current_page = "Home"
+
+if "unlocked_tiers" not in str_app.session_state:
+    # tracks which tiers the current session has authenticated into
+    str_app.session_state.unlocked_tiers = {"Basic": False, "Elite": False, "VIP": False}
+
+def navigate_to(page_name):
+    str_app.session_state.current_page = page_name
+
+def tier_login_gate(tier_name):
+    """Renders a password gate. Returns True once unlocked."""
+    if str_app.session_state.unlocked_tiers[tier_name]:
+        return True
+
+    str_app.title(f"{tier_name} Access")
+    str_app.write("This section is password protected. Enter your access code below.")
+    pw_input = str_app.text_input("Access Password:", type="password", key=f"pw_{tier_name}")
+    col_a, col_b = str_app.columns([1, 1])
+    with col_a:
+        if str_app.button("Unlock", key=f"unlock_{tier_name}"):
+            if pw_input == TIER_PASSWORDS[tier_name]:
+                str_app.session_state.unlocked_tiers[tier_name] = True
+                str_app.rerun()
+            else:
+                str_app.error("Incorrect password.")
+    with col_b:
+        if str_app.button("Return to Core Terminal", key=f"back_{tier_name}"):
+            navigate_to("Home")
+            str_app.rerun()
+    return False
+
+# ==========================================================
+# 7. REUSABLE SERVICE BLOCKS
+# ==========================================================
+def render_file_classifier():
+    str_app.markdown("## Tactical File Classification Engine")
+    uploaded_file = str_app.file_uploader("Upload target pipeline asset (.txt, .csv, .log):", type=["txt", "csv", "log"], key="classifier_upload")
+    raw_file_content = ""
+    if uploaded_file is not None:
+        raw_file_content = uploaded_file.read().decode("utf-8")
+        str_app.success(f"File '{uploaded_file.name}' successfully buffered.")
+
+    text_area_content = str_app.text_area("Or manually paste document content here instead:", value=raw_file_content, key="classifier_text")
+    if str_app.button("Execute Classification Matrix", key="classifier_run"):
+        final_input = text_area_content if text_area_content else raw_file_content
+        if not final_input.strip():
+            str_app.error("Data pipeline buffer empty.")
+        else:
+            with str_app.spinner("Running linguistic taxonomy weights..."):
+                try:
+                    prompt = f"Analyze the following content and strictly categorize it as either 'FINANCIAL RECORD', 'CLIENT FILE', or 'OTHER UNKNOWN LOG'. Provide a brief 2-sentence rationale.\n\nContent:\n{final_input}"
+                    response = client.models.generate_content(model='gemini-2.5-flash', contents=prompt)
+                    str_app.info(response.text)
+                except Exception as e:
+                    str_app.error(f"Error: {str(e)}")
+
+
+def render_clients_database():
+    str_app.markdown("## Clients Master Record Ledger")
+    str_app.write("Manual client/lead tracking ledger. Entries are added only when explicitly submitted below.")
+    str_app.dataframe(str_app.session_state.clients_db, use_container_width=True)
+
+    str_app.write("---")
+    str_app.markdown("### Add New Client Record")
+    c_name = str_app.text_input("Corporate Name:", key="db_name")
+    c_num = str_app.text_input("Contact Number:", key="db_num")
+    c_status = str_app.selectbox("Account Status:", ["Verified Lead", "Pending Integration", "Fake Blocked"], key="db_status")
+
+    if str_app.button("Commit Client Entry", key="db_commit"):
+        if c_name and c_num:
+            new_entry = {"Name": c_name, "Number": c_num, "Account Status": c_status}
+            str_app.session_state.clients_db = pd.concat([str_app.session_state.clients_db, pd.DataFrame([new_entry])], ignore_index=True)
+            str_app.success("Entry added to master ledger.")
+            str_app.rerun()
+        else:
+            str_app.error("Name and Number are required.")
+
+
+def render_threat_scanner():
+    str_app.markdown("## Email & Message Threat Scanner")
+    suspicious_input = str_app.text_area("Paste the corporate email or message here to audit:", key="scanner_text")
+    if str_app.button("Run Advanced Security Audit", key="scanner_run"):
+        if not suspicious_input.strip():
+            str_app.error("Inspection pipeline is empty.")
+        else:
+            if not local_cyberwall_check(suspicious_input):
+                str_app.error("CRITICAL EXPLOIT DETECTED: Intrusion pattern blocked instantly.")
+            else:
+                with str_app.spinner("Orchestrating threat intelligence..."):
+                    try:
+                        security_prompt = "Analyze the text for Phishing, BEC, Urgency Traps or Scams. Format: 1. THREAT LEVEL: [CLEAN/LOW/MEDIUM/CRITICAL], 2. CLASSIFICATION, 3. RISK REPORT."
+                        response = client.models.generate_content(model='gemini-2.5-flash', contents=f"{security_prompt}\n\nSuspicious Text:\n{suspicious_input}")
+                        str_app.info(response.text)
+                    except Exception as e:
+                        str_app.error(f"Error: {str(e)}")
+
+
+def render_marketing_planner():
+    str_app.markdown("## AI Autonomous Marketing Strategy Generator")
+    brand_idea = str_app.text_area("Describe the brand target concept and audience:", key="marketing_text")
+    if str_app.button("Compile Marketing Architecture Plan", key="marketing_run"):
+        if not brand_idea.strip():
+            str_app.error("Input empty.")
+        else:
+            with str_app.spinner("Architecting execution..."):
+                try:
+                    prompt = f"Build a detailed corporate 30-day marketing plan for: {brand_idea}"
+                    response = client.models.generate_content(model='gemini-2.5-flash', contents=prompt)
+                    str_app.info(response.text)
+                except Exception as e:
+                    str_app.error(f"Error: {str(e)}")
+
+
+def render_chatbot():
+    str_app.markdown("## Live Conversational Sales Infrastructure")
+    str_app.write("Active interface for client simulations.")
+    user_message = str_app.text_input("Enter message:", key="chatbot_msg")
+    if str_app.button("Dispatch Message", key="chatbot_send"):
+        if user_message.strip():
+            with str_app.spinner("Processing..."):
+                try:
+                    system_prompt = "You are Fortress AI Sales Agent. Answer corporate client inquiries concisely."
+                    response = client.models.generate_content(model='gemini-2.5-flash', contents=f"{system_prompt}\n\nClient: {user_message}")
+                    str_app.markdown("### Agent Response")
+                    str_app.info(response.text)
+                except Exception as e:
+                    str_app.error(f"Error: {str(e)}")
+
+# ==========================================================
+# 8. TOP-RIGHT TIER NAVIGATION (shown on Home page)
+# ==========================================================
+def render_tier_nav():
+    nav_col1, nav_col2, nav_col3, nav_col4 = str_app.columns([3, 1, 1, 1])
+    with nav_col2:
+        if str_app.button("Basic", key="nav_basic"):
+            navigate_to("Basic")
+            str_app.rerun()
+    with nav_col3:
+        if str_app.button("Elite", key="nav_elite"):
+            navigate_to("Elite")
+            str_app.rerun()
+    with nav_col4:
+        if str_app.button("VIP", key="nav_vip"):
+            navigate_to("VIP")
+            str_app.rerun()
+
+# ==========================================================
+# 9. MAIN ROUTER
+# ==========================================================
+page = str_app.session_state.current_page
+
+# ---------------- HOME ----------------
+if page == "Home":
+    render_tier_nav()
+    str_app.title("The Fortress AI")
+    str_app.subheader("Enterprise Intelligence Core & Brand Protection")
+    str_app.write("---")
+    str_app.caption("Services below are previews. Unlock a tier (top right) to access the tools.")
+
+    services = [
+        ("File Classifier", "Supports document upload and automatic content classification."),
+        ("Clients Master Database", "Central ledger for verified enterprise clients and leads."),
+        ("Email & Message Threat Scanner", "Detects phishing, spam, and fraudulent communication."),
+        ("Autonomous Marketing Planner", "Generates a full corporate marketing strategy on demand."),
+        ("Live Chatbot Terminal", "Conversational sales assistant for client interactions."),
+        ("Advanced Data Engine", "Additional data processing tools available in higher tiers."),
+    ]
+
+    col1, col2 = str_app.columns(2)
+    for i, (name, desc) in enumerate(services):
+        target_col = col1 if i % 2 == 0 else col2
+        with target_col:
+            str_app.markdown(f"""
+                <div class="service-card">
+                    <h4>{name}</h4>
+                    <p style="margin:0;font-size:0.9em;color:#aaaaaa !important;">{desc}</p>
+                </div>
+            """, unsafe_allow_html=True)
+
+# ---------------- BASIC TIER ----------------
+elif page == "Basic":
+    if tier_login_gate("Basic"):
+        if str_app.button("Return to Core Terminal", key="basic_home"):
+            navigate_to("Home")
+            str_app.rerun()
+        str_app.title("Basic Tier")
+        str_app.write("---")
+        tab1, tab2 = str_app.tabs(["Live Chatbot Terminal", "Email & Message Threat Scanner"])
+        with tab1:
+            render_chatbot()
+        with tab2:
+            render_threat_scanner()
+
+# ---------------- ELITE TIER ----------------
+elif page == "Elite":
+    if tier_login_gate("Elite"):
+        if str_app.button("Return to Core Terminal", key="elite_home"):
+            navigate_to("Home")
+            str_app.rerun()
+        str_app.title("Elite Tier")
+        str_app.write("---")
+        tab1, tab2 = str_app.tabs(["File Classifier", "Clients Master Database"])
+        with tab1:
+            render_file_classifier()
+        with tab2:
+            render_clients_database()
+
+# ---------------- VIP TIER ----------------
+elif page == "VIP":
+    if tier_login_gate("VIP"):
+        if str_app.button("Return to Core Terminal", key="vip_home"):
+            navigate_to("Home")
+            str_app.rerun()
+        str_app.title("VIP Tier — Full Access")
+        str_app.write("---")
+        tab1, tab2, tab3, tab4, tab5 = str_app.tabs([
+            "Live Chatbot Terminal",
+            "Email & Message Threat Scanner",
+            "File Classifier",
+            "Clients Master Database",
+            "Marketing Planner",
+        ])
+        with tab1:
+            render_chatbot()
+        with tab2:
+            render_threat_scanner()
+        with tab3:
+            render_file_classifier()
+        with tab4:
+            render_clients_database()
+        with tab5:
+            render_marketing_planner()
